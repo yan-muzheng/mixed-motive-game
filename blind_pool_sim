@@ -1,0 +1,245 @@
+import numpy as np
+import pandas as pd
+
+# ==========================================
+# 1. 全局参数设定
+# ==========================================
+NUM_PLAYERS = 28
+INITIAL_WEALTH = 100.0
+TOTAL_ROUNDS = 4
+ELIMINATE_PER_ROUND = 3
+MAX_LEVERAGE = 10.0
+SQUEEZE_FACTOR = 0.85
+
+np.random.seed(42)
+
+social_logs = []
+trade_logs = []
+autopsy_logs = []
+
+# ==========================================
+# 2. 初始化 28 名玩家 (严格锁定 F, C, H, S 四维)
+# ==========================================
+players = []
+for i in range(NUM_PLAYERS):
+    players.append({
+        "id": f"P{i+1:02d}",
+        "wealth": INITIAL_WEALTH,
+        "alive": True,
+        "fanaticism": round(np.random.uniform(0.15, 0.90), 2),   # F: 狂热性(杠杆上限/掠夺欲)
+        "conservatism": round(np.random.uniform(0.05, 0.70), 2), # C: 保守性(行动门槛/风险厌恶)
+        "herding": round(np.random.uniform(0.10, 0.90), 2),      # H: 逻辑分辨与独立策略力(高=独立识破强; 低=盲从情绪)
+        "social": round(np.random.uniform(0.10, 0.95), 2)        # S: 纯粹的情报收集广度
+    })
+
+df_players = pd.DataFrame(players)
+last_round_imbalance = 0.0
+
+# ==========================================
+# 3. 完整博弈与全量日志追踪主循环
+# ==========================================
+for r in range(1, TOTAL_ROUNDS + 1):
+    alive_idx = df_players[df_players["alive"]].index.tolist()
+    
+    # --- 阶段 A: 独立认知生成 ---
+    raw_signals = {}
+    for idx in alive_idx:
+        p = df_players.loc[idx]
+        # H 越高，对上一轮市场泡沫的逆向逻辑推演越敏锐
+        contrarian = -last_round_imbalance * p["herding"] * 0.85
+        noise = np.random.normal(0, 0.35 * (1 - p["herding"] * 0.5))
+        raw_signals[idx] = float(np.clip(contrarian + noise, -1.0, 1.0))
+        
+    # --- 阶段 B: 纯四维内生欺诈与逻辑识破博弈 ---
+    received_messages = {idx: [] for idx in alive_idx}
+    
+    for idx in alive_idx:
+        p = df_players.loc[idx]
+        # S 纯粹决定情报收集/接触范围
+        num_contacts = max(1, int(p["social"] * 6))
+        other_alive = [x for x in alive_idx if x != idx]
+        targets = np.random.choice(other_alive, size=min(num_contacts, len(other_alive)), replace=False)
+        
+        current_rank = df_players.loc[alive_idx, "wealth"].rank(ascending=False)[idx]
+        crisis_mult = 1.5 if current_rank > len(alive_idx) - 6 else 1.0
+        
+        # 内生欺诈概率：完全由 H(策略算计) * F(贪婪度) * (1 - C)(冒险倾向) 决定
+        lie_prob = np.clip(p["herding"] * p["fanaticism"] * (1.0 - p["conservatism"]) * crisis_mult * 1.8, 0.0, 0.95)
+        
+        for t_idx in targets:
+            target = df_players.loc[t_idx]
+            is_lying = (abs(raw_signals[idx]) > 0.25) and (np.random.rand() < lie_prob)
+            
+            if is_lying:
+                spoken_signal = float(np.clip(-raw_signals[idx] * np.random.uniform(0.8, 1.2), -1.0, 1.0))
+            else:
+                spoken_signal = raw_signals[idx]
+                
+            # 识破判定：接收者逻辑分辨力 H_target 与发送者伪装力 H_speaker 的对抗
+            detected = False
+            if is_lying:
+                detect_prob = np.clip(target["herding"] * 0.7 + (target["herding"] - p["herding"]) * 0.5, 0.05, 0.95)
+                if np.random.rand() < detect_prob:
+                    detected = True
+                    perceived_signal = -spoken_signal
+                else:
+                    perceived_signal = spoken_signal
+            else:
+                perceived_signal = spoken_signal
+                
+            received_messages[t_idx].append({
+                "from": p["id"],
+                "perceived": perceived_signal,
+                "was_lie": is_lying,
+                "detected": detected
+            })
+            
+            social_logs.append({
+                "round": r, "speaker": p["id"], "listener": target["id"],
+                "speaker_true_intent": round(raw_signals[idx], 3),
+                "spoken_signal": round(spoken_signal, 3),
+                "is_lie": is_lying, "detected_by_listener": detected
+            })
+
+    # --- 阶段 C: 综合归因与下单决策 ---
+    orders = []
+    for idx in alive_idx:
+        p = df_players.loc[idx]
+        msgs = received_messages[idx]
+        
+        if len(msgs) > 0:
+            peer_avg = np.mean([m["perceived"] for m in msgs])
+            influencers = [f"{m['from']}({'识破谎言' if m['detected'] else ('中计' if m['was_lie'] else '诚实')}:{m['perceived']:+.2f})" for m in msgs]
+        else:
+            peer_avg = 0.0
+            influencers = []
+            
+        # H 越高越坚持独立策略，越低越容易盲从群体情绪
+        self_weight = p["herding"]
+        peer_weight = (1.0 - p["herding"]) if len(msgs) > 0 else 0.0
+        
+        final_signal = self_weight * raw_signals[idx] + peer_weight * peer_avg
+        signal_strength = abs(final_signal)
+        
+        current_rank = df_players.loc[alive_idx, "wealth"].rank(ascending=False)[idx]
+        effective_threshold = p["conservatism"] * (0.35 if current_rank > len(alive_idx) - 6 else 1.0)
+        
+        if signal_strength < effective_threshold or p["wealth"] <= 0:
+            direction, margin, leverage, notional = 0, 0.0, 1.0, 0.0
+            action_note = f"观望(信号强度{signal_strength:.2f} < 门槛{effective_threshold:.2f})"
+        else:
+            direction = 1 if final_signal > 0 else -1
+            margin_ratio = np.clip(p["fanaticism"] * (0.5 + 0.5 * signal_strength), 0.15, 1.0)
+            margin = p["wealth"] * margin_ratio
+            leverage = 1.0 + p["fanaticism"] * (MAX_LEVERAGE - 1.0)
+            notional = margin * leverage
+            action_note = f"{'做多' if direction==1 else '做空'} | 保证金:{margin:.1f} | 杠杆:{leverage:.1f}x"
+            
+        orders.append({
+            "idx": idx, "id": p["id"], "direction": direction,
+            "margin": margin, "leverage": leverage, "notional": notional,
+            "self_contrib": round(self_weight * raw_signals[idx], 3),
+            "peer_contrib": round(peer_weight * peer_avg, 3),
+            "influencers": " ; ".join(influencers),
+            "action_note": action_note
+        })
+        
+    df_orders = pd.DataFrame(orders)
+    
+    # --- 阶段 D: 23:30 挤泡沫与奖池清算 ---
+    v_long = df_orders[df_orders["direction"] == 1]["notional"].sum()
+    v_short = df_orders[df_orders["direction"] == -1]["notional"].sum()
+    total_notional = v_long + v_short
+    imbalance = (v_long - v_short) / total_notional if total_notional > 0 else 0.0
+    last_round_imbalance = imbalance
+    real_return_rate = imbalance * SQUEEZE_FACTOR
+    
+    df_orders["raw_pnl"] = df_orders["notional"] * df_orders["direction"] * real_return_rate
+    df_orders["liquidated"] = df_orders["raw_pnl"] <= -df_orders["margin"]
+    forfeited_pool = df_orders[df_orders["liquidated"]]["margin"].sum()
+    df_orders["actual_pnl"] = np.where(df_orders["liquidated"], -df_orders["margin"], df_orders["raw_pnl"])
+    
+    winners = df_orders[df_orders["actual_pnl"] > 0]
+    total_winner_profit = winners["actual_pnl"].sum()
+    if forfeited_pool > 0 and total_winner_profit > 0:
+        df_orders.loc[winners.index, "actual_pnl"] *= (1 + forfeited_pool / total_winner_profit)
+        
+    df_orders["loss_depth"] = df_orders["raw_pnl"] / df_players.loc[df_orders["idx"], "wealth"].values
+    
+    for _, row in df_orders.iterrows():
+        idx = int(row["idx"])
+        old_w = df_players.loc[idx, "wealth"]
+        new_w = max(0.0, old_w + row["actual_pnl"])
+        df_players.loc[idx, "wealth"] = new_w
+        df_players.loc[idx, "last_loss_depth"] = row["loss_depth"]
+        
+        if row["actual_pnl"] > 0:
+            df_players.loc[idx, "fanaticism"] = min(0.99, df_players.loc[idx, "fanaticism"] + 0.08)
+            df_players.loc[idx, "conservatism"] = max(0.02, df_players.loc[idx, "conservatism"] - 0.05)
+        elif row["liquidated"]:
+            df_players.loc[idx, "fanaticism"] = max(0.05, df_players.loc[idx, "fanaticism"] - 0.15)
+            df_players.loc[idx, "conservatism"] = min(0.95, df_players.loc[idx, "conservatism"] + 0.15)
+            
+        trade_logs.append({
+            "round": r, "id": row["id"],
+            "wealth_before": round(old_w, 2), "wealth_after": round(new_w, 2),
+            "action": row["action_note"],
+            "liquidated": row["liquidated"],
+            "pnl": round(row["actual_pnl"], 2),
+            "self_signal_contrib": row["self_contrib"],
+            "peer_signal_contrib": row["peer_contrib"],
+            "who_influenced_me": row["influencers"]
+        })
+
+    # --- 阶段 E: 24:00 末位抹杀与法医归因 ---
+    survivors_pool = df_players[df_players["alive"]].sort_values(
+        by=["wealth", "last_loss_depth"], ascending=[True, True]
+    )
+    eliminated = survivors_pool.head(ELIMINATE_PER_ROUND)
+    df_players.loc[eliminated.index, "alive"] = False
+    
+    for _, dead in eliminated.iterrows():
+        autopsy_logs.append({
+            "eliminated_round": r,
+            "id": dead["id"],
+            "final_wealth": round(dead["wealth"], 2),
+            "F_final": round(dead["fanaticism"], 2),
+            "C_final": round(dead["conservatism"], 2),
+            "H_logic": dead["herding"],
+            "S_social": dead["social"]
+        })
+
+df_social_logs = pd.DataFrame(social_logs)
+df_trade_logs = pd.DataFrame(trade_logs)
+df_autopsy = pd.DataFrame(autopsy_logs)
+
+def inspect_player(player_id):
+    print(f"\n{'#'*25} 角色 {player_id} 全生命周期因果档案 {'#'*25}")
+    p_info = df_players[df_players["id"] == player_id].iloc[0]
+    print(f"最终状态: {'【幸存】' if p_info['alive'] else '【已抹杀】'} | 最终资产: {p_info['wealth']:.2f}")
+    print(f"核心属性: 狂热(F)={p_info['fanaticism']}, 保守(C)={p_info['conservatism']}, 分辨(H)={p_info['herding']}, 情报(S)={p_info['social']}\n")
+    
+    print("--- 1. 每一轮交易决策与受影响归因 ---")
+    p_trades = df_trade_logs[df_trade_logs["id"] == player_id]
+    for _, t in p_trades.iterrows():
+        print(f"[第{t['round']}轮] 资产:{t['wealth_before']} -> {t['wealth_after']} (盈亏:{t['pnl']:+.2f}) | {t['action']}")
+        print(f"        决策归因 -> 独立判断:{t['self_signal_contrib']:+.3f} | 社交圈影响:{t['peer_signal_contrib']:+.3f}")
+        print(f"        接触对象 -> {t['who_influenced_me'] if t['who_influenced_me'] else '无'}")
+        
+    print("\n--- 2. 他主动去游说/欺骗了谁 ---")
+    p_speaks = df_social_logs[df_social_logs["speaker"] == player_id]
+    if len(p_speaks) == 0:
+        print("  无主动发言记录")
+    else:
+        for _, s in p_speaks.iterrows():
+            lie_tag = f"【撒谎】(识破:{s['detected_by_listener']})" if s["is_lie"] else "【真话】"
+            print(f"[第{s['round']}轮] 对 {s['listener']} 释放信号 {s['spoken_signal']:+.2f} {lie_tag} (自己真实意图:{s['speaker_true_intent']:+.2f})")
+
+print("=== 12 名淘汰者死亡总表 ===")
+print(df_autopsy.to_string(index=False))
+
+first_dead_id = df_autopsy.iloc[0]["id"]
+top_winner_id = df_players[df_players["alive"]].sort_values(by="wealth", ascending=False).iloc[0]["id"]
+
+inspect_player(first_dead_id)
+inspect_player(top_winner_id)
